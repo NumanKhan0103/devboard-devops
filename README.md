@@ -1,277 +1,187 @@
-# DevBoard — Advanced (UI + Go + Postgres)
+# DevBoard: Full-Stack App with a Complete CI/CD & DevSecOps Pipeline
 
-This is the same DevBoard UI as the `master` branch, but now the data comes
-from a **real backend** instead of fake in-memory data.
+A small task board (React + Go + PostgreSQL) that I used to build a **production-style CI/CD and DevSecOps pipeline from scratch**: code quality checks, secret scanning, dependency scanning, container scanning, SAST, DAST, Docker image publishing, automated deployment, plus Kubernetes manifests.
 
-Three pieces talk to each other:
-
-```
-browser  →  frontend (React)  →  backend (Go API)  →  database (Postgres)
-```
-
-- **frontend** — the React app. It also forwards anything starting with `/api`
-  to the backend.
-- **backend** — a small Go program that reads and writes the database.
-- **database** — Postgres, with some example projects and tasks loaded on first
-  start.
-
-There's no login and no AI here on purpose. The whole point is to *see how the
-pieces connect*.
+> The base app is Shubham Londhe's DevBoard teaching app (TrainWithShubham). **The pipeline, security scanning, deployment and Kubernetes setup are my work** (55+ commits on this fork).
 
 ---
 
-## What you need
+## The app
 
-- **Docker** (with Docker Compose, which comes with Docker Desktop).
-- That's it. You do **not** need Node, Go, or Postgres installed — they all run
-  inside containers.
+```
+browser  →  frontend (React + Vite)  →  backend (Go API)  →  PostgreSQL
+```
+
+| Part | Tech | What it does |
+|---|---|---|
+| **Frontend** | React, Vite, Tailwind CSS | The DevBoard dashboard: projects, tasks, task status and search. Forwards every `/api/...` call to the backend |
+| **Backend** | Go | REST API that reads and writes projects and tasks in PostgreSQL, with a `/health` check |
+| **Database** | PostgreSQL 16 | Loads the schema and example data automatically on first start (`init/postgres/`) |
 
 ---
 
-## Part 1 — The manual way (do it by hand to understand it)
+## What I built: the CI/CD & DevSecOps pipeline
 
-Run all commands from this folder. We'll start the three pieces one by one, the
-hard way, so you can see exactly what Docker Compose does for you later.
+Every push to `master` runs one orchestrated GitHub Actions workflow (`devsecops.yml`) that calls reusable workflows:
 
-### Step 1: Create a network
+```mermaid
+flowchart LR
+    A[Push to master] --> B[Code quality]
+    A --> C[Secret scanning]
+    A --> D[Dependency scanning]
+    A --> E[Dockerfile lint + image scan]
+    A --> F[SonarQube SAST]
+    B & C & D & E & F --> G[Build & push images to Docker Hub]
+    G --> H[Deploy with Docker Compose<br/>self-hosted runner on EC2]
+    H --> I[OWASP ZAP DAST scan<br/>against the live app]
+```
 
-Containers can only find each other by name if they're on the **same network**.
-So first we make one:
+| Stage | Workflow | Tools |
+|---|---|---|
+| Code quality | `code-quality.yml` | npm tests + ESLint (frontend), `gofmt` + `go vet` (backend) |
+| Secret scanning | `secret-scanning.yml` | Gitleaks, Betterleaks, results uploaded as SARIF |
+| Dependency scanning | `dependency-scan.yml` | `govulncheck` (Go), npm dependency audit, report saved as an artifact |
+| Container security | `docker-scans.yml` | Hadolint (Dockerfile lint), Trivy image scan, for frontend and backend |
+| SAST | `sonar-scan.yml` | SonarQube (self-hosted on AWS EC2) |
+| Publish | `docker-push.yml` | Builds and pushes both images to Docker Hub |
+| Deploy | `deploye.yml` | Self-hosted runner pulls the images and starts the stack with Docker Compose |
+| DAST | `dast.yml` | OWASP ZAP full scan against the deployed app |
+
+The build only goes to Docker Hub after **all** checks pass, and deployment only runs after the push succeeds.
+
+**Jenkins pipeline.** The repo also includes a `Jenkinsfile` with the same flow on Jenkins, triggered by a GitHub webhook: Checkout → Docker Hub login → Build backend & frontend → Test → Push to Docker Hub → Deploy.
+
+**Kubernetes (`k8s/`).** Manifests to run the stack on a cluster:
+
+- Namespace, ConfigMap and Secrets
+- PostgreSQL StatefulSet, Service and init script
+- Backend and frontend Deployments and Services
+- HorizontalPodAutoscaler for the frontend (1–5 replicas)
+- RBAC: service account, an admin role, and a limited "intern" role with its binding
+
+---
+
+## Run it locally
+
+You only need **Docker** (with Docker Compose). Node, Go and PostgreSQL all run inside containers.
+
+### Option 1: Docker Compose (recommended)
 
 ```bash
+git clone https://github.com/NumanKhan0103/devboard.git
+cd devboard
+cp .env.example .env
+docker compose up --build
+```
+
+Then open:
+
+| What | Where |
+|---|---|
+| App | http://localhost:8080 |
+| Backend health check | http://localhost:8081/health |
+| PostgreSQL | `localhost:5432` (user / password / db: `devboard`) |
+
+Stop it with `docker compose down`. Ports and passwords can be changed in `.env`.
+
+### Option 2: `make` (Linux, macOS or WSL)
+
+```bash
+make up      # creates .env if missing, builds and starts everything
+make logs    # follow the logs
+make smoke   # quick check that frontend, backend and database work
+make reset   # wipe the database and start fresh
+make down    # stop everything
+```
+
+### Option 3: Manually with Docker (to see how the pieces connect)
+
+<details>
+<summary>Show the step-by-step commands</summary>
+
+```bash
+# 1. A shared network so containers can find each other by name
 docker network create devboard-net
-```
 
-### Step 2: Build the images
-
-The frontend and backend are *our* code, so we build an image for each. The
-database is not our code — it's the official Postgres image — so there's
-nothing to build for it.
-
-```bash
+# 2. Build the two images
 docker build -t devboard-frontend ./frontend
 docker build -t devboard-backend ./backend
-```
 
-The first build downloads base images and compiles the code, so it can take a
-few minutes. Later builds are much faster.
-
-### Step 3: Run the database
-
-We name it `postgres`. The backend will look for it by that exact name. The
-`-v ./init/postgres:...` line loads the example data the first time it starts.
-
-```bash
+# 3. Database (named "postgres", the backend looks for this name)
 docker run -d --name postgres --network devboard-net \
-  -e POSTGRES_USER=devboard \
-  -e POSTGRES_PASSWORD=devboard \
-  -e POSTGRES_DB=devboard \
+  -e POSTGRES_USER=devboard -e POSTGRES_PASSWORD=devboard -e POSTGRES_DB=devboard \
   -v "$PWD/init/postgres":/docker-entrypoint-initdb.d:ro \
-  -p 5432:5432 \
-  postgres:16-alpine
-```
+  -p 5432:5432 postgres:16-alpine
 
-### Step 4: Run the backend
-
-We name it `backend` (the frontend looks for this name). We also tell it how to
-reach the database with `POSTGRES_URL` — notice it uses the name `postgres`.
-
-```bash
+# 4. Backend (named "backend", the frontend looks for this name)
 docker run -d --name backend --network devboard-net \
   -e PORT=8080 \
   -e POSTGRES_URL="postgres://devboard:devboard@postgres:5432/devboard?sslmode=disable" \
-  -p 8081:8080 \
-  devboard-backend
-```
+  -p 8081:8080 devboard-backend
 
-### Step 5: Run the frontend
+# 5. Frontend (serves on 4173 inside the container)
+docker run -d --name frontend --network devboard-net -p 8080:4173 devboard-frontend
 
-It serves the app on port 4173 inside the container; we map it to 8080 on your
-machine.
+# Open http://localhost:8080. If the first load errors, the backend is still starting: refresh.
 
-```bash
-docker run -d --name frontend --network devboard-net \
-  -p 8080:4173 \
-  devboard-frontend
-```
-
-### Step 6: Open it and check
-
-Open **http://localhost:8080** in your browser — you should see the DevBoard
-dashboard with some example tasks. (If the page shows an error for a second on
-first load, the backend is still starting up — just refresh.)
-
-Then check the wiring from the terminal:
-
-```bash
-curl http://localhost:8081/health                      # backend says OK
-curl "http://localhost:8080/api/tasks?project_id=1"    # app → backend → database
-```
-
-### Step 7: Stop and clean up
-
-```bash
+# Clean up
 docker rm -f frontend backend postgres
 docker network rm devboard-net
 ```
 
-### The one thing to remember: names
+</details>
 
-The backend finds the database using the name `postgres` (see `POSTGRES_URL`).
-The frontend finds the backend using the name `backend` (see
-`frontend/vite.config.js`). So those container **names must match**, and they
-only work because everything is on the same `devboard-net` network.
+### Option 4: Kubernetes
 
-That's a lot of typing, and you have to start them in the right order. This is
-exactly the problem Docker Compose solves.
+With a cluster ready (for example kind or minikube) and the images available in Docker Hub:
+
+```bash
+kubectl apply -f k8s/namespace.yml
+kubectl apply -f k8s/
+kubectl get pods -A | grep devboard
+```
 
 ---
 
-## Part 2 — The easy way: Docker Compose
+## Use the pipeline on your own fork
 
-Compose does everything from Part 1 — the network, the names, the order, the
-environment values — from one file (`docker-compose.yml`).
+Add these in **Settings → Secrets and variables → Actions**:
 
-First, create your settings file (one time only). Compose reads it to fill in
-passwords and ports, so the stack won't start without it:
+| Name | Type | Used for |
+|---|---|---|
+| `DOCKERHUB_USERNAME` | Variable | Docker Hub login and image names |
+| `DOCKERHUB_TOKEN` | Secret | Docker Hub access token |
+| `SONAR_HOST_URL` | Secret | Your SonarQube server URL |
+| `SONAR_TOKEN` | Secret | SonarQube user token |
+| `EC2_HOST` | Secret | Address of the deployed app, used by the ZAP scan |
 
-```bash
-cp .env.example .env
-```
+You also need a **self-hosted GitHub Actions runner** on the server you deploy to (for example an EC2 instance with Docker installed).
 
-Then start everything with one command:
-
-```bash
-docker compose up --build
-```
-
-The first build can take a few minutes. When it's done, open
-**http://localhost:8080** in your browser.
-
-Stop it:
+**SonarQube on EC2 (self-hosted):**
 
 ```bash
-docker compose down
+docker run -itd --name SonarQube-Server -p 9000:9000 sonarqube:community
 ```
 
-| Piece    | Open in browser / curl        | Notes                                   |
-| -------- | ----------------------------- | --------------------------------------- |
-| Frontend | http://localhost:8080         | the app; forwards `/api` to the backend |
-| Backend  | http://localhost:8081/health  | the Go API (the app uses it via `/api`) |
-| Postgres | localhost:5432                | user / password: `devboard` / `devboard`|
+Open port `9000` in the EC2 security group, browse to `http://<EC2_IP>:9000`, log in with `admin` / `admin` (you'll be asked to change it), then generate a token under **My Account → Security** and save it as `SONAR_TOKEN`.
 
 ---
 
-## Part 3 — The shortcut: `make`
-
-You don't even have to remember the Compose commands. Run `make` to see what's
-available:
-
-```bash
-make           # list all commands
-make setup     # create your .env file (first time only)
-make up        # build and start everything
-make down      # stop everything
-make logs      # watch the logs
-make reset     # wipe the database and start fresh
-make smoke     # quick check that everything works
-```
-
-`make up` creates `.env` for you automatically, so it's the simplest way to start.
-
-> `make` is optional. It's already available on Linux and macOS (on macOS you may
-> need Xcode Command Line Tools: `xcode-select --install`). On Windows, either use
-> WSL or just run the `docker compose` commands from Part 2 directly.
-
----
-
-## Settings live in `.env`
-
-All the changeable values (passwords, ports) live in one file. The first time,
-copy the example:
-
-```bash
-cp .env.example .env     # or: make setup
-```
-
-`.env.example` is the template kept in git. Your real `.env` is ignored by git,
-so in a real project your secrets never get committed.
-
----
-
-## The API (for reference)
-
-The browser calls these as `/api/...`; the backend serves them at the root.
-
-| Method | Path                      | What it does                          |
-| ------ | ------------------------- | ------------------------------------- |
-| GET    | `/projects`               | list projects                         |
-| POST   | `/projects`               | create a project                      |
-| GET    | `/tasks?project_id=N`     | list tasks in a project               |
-| POST   | `/tasks`                  | create a task                         |
-| PATCH  | `/tasks/:id`              | update a task (e.g. change status)    |
-| GET    | `/search?q=&project_id=N` | search tasks by title                 |
-| GET    | `/health`                 | health check                          |
-
-## Folder layout
+## Project structure
 
 ```
 .
-├── docker-compose.yml   starts frontend + backend + postgres together
-├── Makefile             short commands (make up, make down, ...)
-├── .env.example         template for settings (copy to .env)
-├── frontend/            React app (Vite). Serves the UI, forwards /api
-├── backend/             Go API (main.go + Dockerfile)
-└── init/postgres/       schema + example data, loaded on first start
+├── .github/workflows/   CI/CD + DevSecOps pipeline (reusable workflows)
+├── Jenkinsfile          Same pipeline for Jenkins
+├── k8s/                 Kubernetes manifests (deployments, services, HPA, RBAC, secrets)
+├── docker-compose.yml   Runs frontend + backend + postgres together
+├── Makefile             Short commands (make up, make down, ...)
+├── .env.example         Settings template (copy to .env)
+├── frontend/            React app (Vite + Tailwind)
+├── backend/             Go API (main.go, tests, Dockerfile)
+└── init/postgres/       Schema + example data, loaded on first start
 ```
 
 ---
 
-## CI/CD DevSecOps Setup
-
-The repository contains GitHub Actions workflows configured with SonarQube (SAST) and OWASP ZAP (DAST) scanning.
-
-### How to Install and Set Up SonarQube on EC2
-
-To run your own self-hosted SonarQube server on your AWS EC2 instance:
-
-1. **Start the SonarQube Container**:
-   Ensure Docker is installed on your EC2 instance, then run:
-   ```bash
-   docker run -itd --name SonarQube-Server -p 9000:9000 sonarqube:community
-   ```
-
-2. **Access the Web Interface**:
-   - Make sure port `9000` is open in your **AWS EC2 Security Group** inbound rules.
-   - Access `http://<YOUR_EC2_PUBLIC_IP>:9000` in your browser.
-   - Log in using default credentials: Username: `admin` / Password: `admin` (you will be prompted to change it)
-
-
-### How to configure SonarQube Secrets
-
-To enable SonarQube scanning in your GitHub Actions pipeline:
-
-1. **Get the Host URL**:
-   - If using a self-hosted instance, your `SONAR_HOST_URL` is the URL where SonarQube is hosted (e.g., `http://your-sonarqube-ip:9000`).
-   - If using SonarCloud, use `https://sonarcloud.io`.
-2. **Generate a SonarQube Token**:
-   - In SonarQube: Go to your **Profile (User Icon) > My Account > Security**.
-   - Under **Generate Tokens**, enter a token name, select the **User Token** type, and click **Generate**.
-   - Copy the generated token string.
-3. **Add Secrets to GitHub**:
-   - Go to your GitHub Repository settings.
-   - Navigate to **Settings > Secrets and variables > Actions**.
-   - Add two Repository Secrets:
-     - `SONAR_TOKEN`: Paste the SonarQube token you copied.
-     - `SONAR_HOST_URL`: Paste your SonarQube server URL.
-
-### How to configure Docker Hub Credentials
-
-To allow the CI pipeline to build and push images to Docker Hub:
-1. Navigate to **Settings > Secrets and variables > Actions**.
-2. Under the **Variables** tab, add:
-   - `DOCKERHUB_USERNAME`: Your Docker Hub username.
-3. Under the **Secrets** tab, add:
-   - `DOCKERHUB_TOKEN`: A Personal Access Token (PAT) generated from Docker Hub.
-
-
+**Author of the pipeline:** Said Numan Bacha · [LinkedIn](https://www.linkedin.com/in/said-numan) · [GitHub](https://github.com/NumanKhan0103)
