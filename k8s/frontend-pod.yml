@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: frontend-pod
+  namespace: devboard
+  labels:
+    app: frontend
+spec:
+  containers:
+    - name: frontend
+      image: numankhan03404619940/devboard-frontend:latest
+      ports:
+        - containerPort: 4173
